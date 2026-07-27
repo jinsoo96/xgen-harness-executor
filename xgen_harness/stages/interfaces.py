@@ -4,11 +4,6 @@
 Stage×Strategy 이중 추상화를 Python ABC로 구현.
 각 스테이지는 1개 이상의 Strategy 슬롯을 가지고,
 슬롯마다 갈아끼울 수 있는 구현체를 인스턴스로 보유.
-
-xgen-workflow 이식 시 고려사항:
-- ToolRouter: MCP는 xgen-mcp-station HTTP, Node Bridge는 xgen-workflow 내부
-- EvaluationStrategy: 독립 LLM 호출 → 프로바이더 인터페이스 재사용
-- RetryStrategy: 429/529 재시도 → 프로바이더별 다를 수 있음
 """
 
 from abc import ABC, abstractmethod
@@ -43,23 +38,19 @@ class Strategy(ABC):
 class StrategySlot:
     """Strategy 슬롯 메타데이터 — UI의 드롭다운 하나에 대응"""
     slot_name: str              # "provider", "retry", "executor"
-    current_impl: str           # 현재 선택된 구현체 이름
-    available_impls: list[str]  # 선택 가능한 구현체 목록
+    current_impl: str
+    available_impls: list[str]
     description: str = ""
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  S00 Harness — 본문 LLM 호출 Transport 전략 (v0.14.0)
-#  "streaming" / "batch" 등은 이 인터페이스의 구현체.
-#  외부 패키지가 새 Transport 를 entry_points 로 얹을 수 있음.
+#  S00 Harness — 본문 LLM 호출 Transport 전략
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class TransportStrategy(Strategy):
-    """s00_harness 의 본문 LLM 호출 전송 전략 인터페이스.
+    """본문 LLM 호출 전송 전략 ("streaming" / "batch" 등).
 
-    하드코딩된 "streaming vs batch" 분기를 대체. Pipeline 은 Strategy 인스턴스만
-    받고, 세부는 전적으로 impl 에 위임. 플러그인이 WebSocket / 재시도 정책이
-    다른 전송 / 로깅 wrap 등 임의의 Transport 를 등록 가능.
+    외부 패키지가 entry_points 로 새 Transport 를 등록할 수 있다.
     """
 
     @abstractmethod
@@ -80,7 +71,6 @@ class RetryStrategy(Strategy):
 
     @abstractmethod
     def should_retry(self, error: Exception, attempt: int) -> bool:
-        """이 에러에 대해 재시도할지 결정"""
         ...
 
     @abstractmethod
@@ -100,24 +90,17 @@ class RetryStrategy(Strategy):
 
 @dataclass
 class ToolResult:
-    """도구 실행 결과 — 모든 도구 라우터가 이 타입을 반환"""
+    """도구 실행 결과"""
     content: str
     is_error: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class ToolRouter(Strategy):
-    """도구 라우팅 인터페이스.
-
-    xgen-workflow 이식 시:
-    - MCP 도구: xgen-mcp-station HTTP → MCPToolRouter
-    - Node Bridge 도구: xgen-workflow 내부 → NodeBridgeRouter
-    - 빌트인 도구: discover_tools 등 → BuiltinRouter
-    """
+    """도구 라우팅 인터페이스"""
 
     @abstractmethod
     async def route(self, tool_name: str, tool_input: dict) -> ToolResult:
-        """도구 이름으로 라우팅하여 실행"""
         ...
 
     @abstractmethod
@@ -145,7 +128,7 @@ class ToolExecutor(Strategy):
 
 @dataclass
 class EvaluationResult:
-    """평가 결과 — 모든 EvaluationStrategy가 이 타입을 반환"""
+    """평가 결과"""
     passed: bool
     score: float                     # 0.0 ~ 1.0
     feedback: str = ""
@@ -154,13 +137,7 @@ class EvaluationResult:
 
 
 class EvaluationStrategy(Strategy):
-    """응답 품질 평가 전략 인터페이스.
-
-    구현체:
-    - LLMJudge: 독립 LLM 호출로 4가지 기준 평가 (기본)
-    - RuleBased: 길이/키워드/정규식 규칙 (빠름, LLM 비용 없음)
-    - NoValidation: 항상 통과 (검증 불필요 시)
-    """
+    """응답 품질 평가 전략 인터페이스"""
 
     @abstractmethod
     async def evaluate(
@@ -177,7 +154,6 @@ class QualityScorer(Strategy):
 
     @abstractmethod
     def score(self, criteria: dict[str, float]) -> float:
-        """개별 기준 점수 → 종합 점수"""
         ...
 
 
@@ -186,13 +162,7 @@ class QualityScorer(Strategy):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class ToolDiscoveryStrategy(Strategy):
-    """도구 디스커버리 전략 인터페이스.
-
-    구현체:
-    - ProgressiveDisclosure: 메타데이터만 → discover_tools → 실행 (기본)
-    - EagerLoad: 모든 도구 스키마 즉시 로드
-    - NoDiscovery: 도구 인덱싱 비활성화
-    """
+    """도구 디스커버리 전략 인터페이스"""
 
     @abstractmethod
     async def discover(
@@ -213,13 +183,7 @@ class ToolDiscoveryStrategy(Strategy):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class ContextCompactor(Strategy):
-    """컨텍스트 압축 전략 인터페이스.
-
-    구현체:
-    - TokenBudget: 토큰 예산 기반 3단계 압축 (기본)
-    - SlidingWindow: 최근 N개 메시지만 유지
-    - Summarize: LLM으로 이전 대화 요약
-    """
+    """컨텍스트 압축 전략 인터페이스"""
 
     @abstractmethod
     async def compact(
@@ -241,11 +205,6 @@ class DecideStrategy(Strategy):
     """루프 계속/완료 판단 전략 인터페이스.
 
     Stage.execute() 는 이 메서드로 전적으로 위임한다 — Stage 내부 분기 로직 금지.
-    각 구현체가 자기만의 판단 규칙을 전부 들고 있어야 한다.
-
-    구현체:
-    - Threshold: Guard 체인 + 도구 호출/점수/텍스트 기반 판단 (기본)
-    - AlwaysPass: 1회 실행 후 즉시 complete (루프 없음)
     """
 
     @abstractmethod
@@ -257,7 +216,7 @@ class DecideStrategy(Strategy):
           reason: 사람이 읽는 이유
           guard: (optional) 차단된 guard 이름
 
-        params 는 Stage 가 수집한 stage_params — guards / cost_budget_usd /
-        token_budget / max_retries 등 Strategy 가 직접 가져올 필요 없게 미리 전달.
+        params 는 Stage 가 수집한 stage_params (guards / cost_budget_usd /
+        token_budget / max_retries 등).
         """
         ...
